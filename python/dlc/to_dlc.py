@@ -375,6 +375,9 @@ class Converter:
 
     def split(self, n):
         axis = int(n.attr('axis', 0))
+        src_shape = self.shapes.get(n.inputs[0])
+        if axis < 0 and src_shape:
+            axis += len(src_shape)
         sizes = n.attr('split')
         if sizes is None and len(n.inputs) > 1 and n.inputs[1] in self.consts:
             sizes = _ints_of(self.consts[n.inputs[1]])
@@ -507,8 +510,12 @@ class Converter:
             for name in n.inputs:
                 if name in self.consts and name not in self.g.tensors:
                     self.static(self.consts[name])
+            axis = int(n.attr('axis', 0))
+            src = self.shapes.get(n.inputs[0])
+            if axis < 0 and src:
+                axis += len(src)
             return self.emit('Concat', n.name, n.inputs, n.outputs,
-                             [Attr('axis', int(n.attr('axis', 0)), 'int32')])
+                             [Attr('axis', axis, 'int32')])
         if t == 'Transpose':
             perm = n.attr('perm') or []
             return self.emit('Transpose', n.name, [n.inputs[0]], n.outputs,

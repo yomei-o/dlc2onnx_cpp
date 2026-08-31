@@ -70,6 +70,14 @@ def _resolve_reshape(target, total):
     return out
 
 
+def _axis(node, shape, default=0):
+    """ONNX allows a negative axis; resolve it against the rank."""
+    axis = int(node.attr('axis', default))
+    if axis < 0 and shape:
+        axis += len(shape)
+    return axis
+
+
 def infer_node(node, ins):
     """Shapes of one node's outputs given its input shapes, or None each."""
     t = node.type
@@ -101,13 +109,13 @@ def infer_node(node, ins):
             acc = _broadcast(acc, other)
         out = [acc]
     elif t == 'Concat':
-        axis = int(node.attr('axis', 0))
+        axis = _axis(node, ins[0])
         if all(s is not None for s in ins) and ins:
             acc = list(ins[0])
             acc[axis] = sum(s[axis] for s in ins)
             out = [acc]
     elif t == 'Split':
-        axis = int(node.attr('axis', 0))
+        axis = _axis(node, ins[0])
         cuts = node.ints('split_index', []) or []
         s = ins[0]
         if s is not None:
@@ -154,7 +162,7 @@ def infer_node(node, ins):
         if a is not None and bshape is not None:
             out = [list(a[:-1]) + [bshape[-1]]]
     elif t == 'Gather':
-        axis = int(node.attr('axis', 0))
+        axis = _axis(node, ins[0])
         data, idx = ins[0], ins[1] if len(ins) > 1 else None
         if data is not None and idx is not None:
             out = [list(data[:axis]) + list(idx) + list(data[axis + 1:])]

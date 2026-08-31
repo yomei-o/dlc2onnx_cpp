@@ -177,6 +177,101 @@ def test_round_trip(onnx_path):
     report('roundtrip %s' % name, diff == 0.0, 'max abs diff %g' % diff)
 
 
+def _exe(name):
+    for candidate in (os.path.join(ROOT, 'build', name + '.exe'),
+                      os.path.join(ROOT, 'build', name)):
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def test_cpp_dlc_to_onnx(name):
+    """The C++ port must produce an ONNX that computes what Python's does."""
+    exe = _exe('dlc2onnx')
+    path = model_path(name)
+    if exe is None or path is None:
+        return report('cpp dlc2onnx %s' % name, None,
+                      'binary not built' if exe is None else 'model not fetched')
+    if ort is None:
+        return report('cpp dlc2onnx %s' % name, None, 'onnxruntime not installed')
+    out = os.path.join(tempfile.gettempdir(), 'cpp_' + name + '.onnx')
+    proc = subprocess.run([exe, path, '-o', out, '-q'],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        return report('cpp dlc2onnx %s' % name, False,
+                      proc.stderr.strip()[:180])
+    try:
+        blob, _ = dlcconvert.convert(dlcmodel.load(path))
+        ok, py_session = check_onnx(blob)
+        if not ok:
+            return report('cpp dlc2onnx %s' % name, False, py_session)
+        cpp_session = ort.InferenceSession(out,
+                                           providers=['CPUExecutionProvider'])
+        rng = np.random.default_rng(3)
+        feed = {}
+        for i in py_session.get_inputs():
+            dims = [d if isinstance(d, int) and d > 0 else 1 for d in i.shape]
+            feed[i.name] = rng.random(dims, dtype=np.float32)
+        a = py_session.run(None, feed)
+        b = cpp_session.run(None, {i.name: feed[i.name]
+                                   for i in cpp_session.get_inputs()})
+        diff = max(float(np.abs(x - y).max()) for x, y in zip(a, b))
+    except Exception as exc:                    # noqa: BLE001
+        return report('cpp dlc2onnx %s' % name, False, repr(exc)[:180])
+    report('cpp dlc2onnx %s' % name, diff == 0.0,
+           'python vs c++ max abs diff %g' % diff)
+
+
+def test_cpp_onnx_to_dlc(onnx_path):
+    """The C++ onnx2dlc must write the same graph the Python one writes."""
+    exe = _exe('onnx2dlc')
+    name = os.path.basename(onnx_path)
+    if exe is None or not os.path.exists(onnx_path):
+        return report('cpp onnx2dlc %s' % name, None,
+                      'binary not built' if exe is None
+                      else 'reference model not built')
+    out = os.path.join(tempfile.gettempdir(), 'cpp_' + name + '.dlc')
+    proc = subprocess.run([exe, onnx_path, '-o', out, '-q'],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        return report('cpp onnx2dlc %s' % name, False,
+                      proc.stderr.strip()[:180])
+    try:
+        src = onnx_read.load(onnx_path)
+        py_model, _ = to_dlc.convert(src)
+        a = py_model.graphs[0]
+        b = dlcmodel.load(out).graphs[0]
+    except Exception as exc:                    # noqa: BLE001
+        return report('cpp onnx2dlc %s' % name, False, repr(exc)[:180])
+    if len(a.nodes) != len(b.nodes) or len(a.tensors) != len(b.tensors):
+        return report('cpp onnx2dlc %s' % name, False,
+                      'node/tensor count differs (%d/%d vs %d/%d)'
+                      % (len(a.nodes), len(a.tensors), len(b.nodes),
+                         len(b.tensors)))
+    for na, nb in zip(a.nodes, b.nodes):
+        if (na.name, na.type, na.inputs, na.outputs) !=                 (nb.name, nb.type, nb.inputs, nb.outputs):
+            return report('cpp onnx2dlc %s' % name, False,
+                          'node %r differs' % na.name)
+        for key in na.attrs:
+            va = na.attrs[key].value
+            vb = nb.attrs[key].value if key in nb.attrs else None
+            if isinstance(va, dlcmodel.Tensor):
+                if na.ints(key) != nb.ints(key):
+                    return report('cpp onnx2dlc %s' % name, False,
+                                  'attribute %r differs on %r' % (key, na.name))
+            elif va != vb:
+                return report('cpp onnx2dlc %s' % name, False,
+                              'attribute %r differs on %r' % (key, na.name))
+    for key, ta in a.tensors.items():
+        tb = b.tensors.get(key)
+        if tb is None or (ta.shape, ta.dtype, ta.data) !=                 (tb.shape, tb.dtype, tb.data):
+            return report('cpp onnx2dlc %s' % name, False,
+                          'tensor %r differs' % key)
+    report('cpp onnx2dlc %s' % name, True,
+           '%d nodes, %d tensors identical to the Python port'
+           % (len(a.nodes), len(a.tensors)))
+
+
 def main():
     names = ['yolov8n.dlc', 'yolov8n_op11_v1.dlc', 'yolov8n_op11_v2.dlc',
              'sample.dlc', 'inception_v3_quantized.dlc']
@@ -188,6 +283,12 @@ def main():
     print()
     for path in sys.argv[1:]:
         test_round_trip(path)
+    print()
+    for name in names:
+        test_cpp_dlc_to_onnx(name)
+    print()
+    for path in sys.argv[1:]:
+        test_cpp_onnx_to_dlc(path)
 
     print('\n%d passed, %d failed, %d skipped' % (len(PASS), len(FAIL),
                                                   len(SKIP)))
