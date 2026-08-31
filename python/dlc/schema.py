@@ -28,6 +28,25 @@ def data_type(code):
     return '%s%d' % (family, width)
 
 
+_CODE_FROM_NAME = None
+
+
+def dtype_code(name):
+    """Inverse of data_type()."""
+    global _CODE_FROM_NAME
+    if _CODE_FROM_NAME is None:
+        table = {}
+        for fam, prefix in _FAMILY.items():
+            for width in (4, 8, 16, 32, 64):
+                code = fam << 8 | int(str(width), 16)
+                table['%s%d' % (prefix, width)] = code
+        table.update({v: k for k, v in _DTYPE_EXTRA.items()})
+        _CODE_FROM_NAME = table
+    if name not in _CODE_FROM_NAME:
+        raise KeyError('no DLC data type code for %r' % name)
+    return _CODE_FROM_NAME[name]
+
+
 def dtype_size(name):
     for n in (64, 32, 16, 8, 4):
         if name.endswith(str(n)):
@@ -77,10 +96,12 @@ class V4:
     INFO_A = 8             # TensorInfo1: per tensor quantisation encoding
     INFO_B = 10            # TensorInfo2: per axis encoding list
 
-    ENC_AXIS = 4
-    ENC_SCALE = 6
-    ENC_MIN = 8
-    ENC_MAX = 10
+    # field order pinned against models/sample.dlc, where
+    # (0 + offset) * scale reproduces min and (255 + offset) * scale the max
+    ENC_BITWIDTH = 4
+    ENC_MIN = 6
+    ENC_MAX = 8
+    ENC_SCALE = 10
     ENC_OFFSET = 12
 
     AXIS_ENC_I1 = 4
@@ -142,6 +163,10 @@ class V3:
     PARAMS_NODES = 4
     NPARAMS_NAME = 4
     NPARAMS_WEIGHTS = 6
+
+    # v3 stores tensor element types as a small enum, not the 16 bit code
+    DTYPE = {6: 'uint8', 9: 'float32', 10: 'float16', 11: 'int32',
+             12: 'int8', 13: 'uint32'}
 
     # attribute type tags used by the v3 encoding
     T_BOOL = 1

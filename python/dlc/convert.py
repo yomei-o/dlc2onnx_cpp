@@ -17,6 +17,7 @@ the weights simply no longer exist separately.
 import struct
 
 from . import onnx_proto as op
+from . import schema
 from .model import Tensor
 
 NHWC_TO_NCHW = [0, 3, 1, 2]
@@ -59,42 +60,46 @@ def _transpose_bytes(raw, shape, perm, itemsize):
     return bytes(out), dst_shape
 
 
+_QFMT = {8: ('b', 'B', 1), 16: ('h', 'H', 2), 32: ('i', 'I', 4)}
+
+
 def _dequantize(raw, dtype, quant, shape):
-    """quint8/qint8 -> float32 using the SNPE encoding real = (q + offset) * scale."""
-    n = len(raw)
-    signed = dtype.startswith('qint') or dtype.startswith('int')
+    """Fixed point -> float32 using the SNPE encoding real = (q + offset) * scale.
+
+    Confirmed against models/sample.dlc and models/inception_v3_quantized.dlc,
+    where feeding q = 0 and q = 255 through it reproduces the stored min and
+    max exactly.  Bias tensors are qint32, not qint8, so the element width
+    comes from the encoding rather than being assumed.
+    """
     if quant is None:
         raise ConvertError('quantized tensor without an encoding')
+    signed = dtype.startswith(('qint', 'int'))
+    # the element width comes from the type name, not the encoding: a per axis
+    # encoding leaves its bitwidth field at 8 even for a qint32 bias
+    bits = (schema.dtype_size(dtype) or 1) * 8
+    if bits not in _QFMT:
+        raise ConvertError('unsupported quantized width %r' % bits)
+    code = _QFMT[bits][0 if signed else 1]
+    size = _QFMT[bits][2]
+    n = len(raw) // size
+    qs = struct.unpack_from('<%d%s' % (n, code), raw, 0)
+
     if quant.per_axis:
-        # per axis encodings apply along quant.axis of the tensor shape
         axis = quant.axis if quant.axis is not None else 0
         inner = 1
         for d in shape[axis + 1:]:
             inner *= d
-        outer = 1
-        for d in shape[:axis]:
-            outer *= d
         chans = shape[axis] if axis < len(shape) else 1
         vals = []
-        for o in range(outer):
-            for c in range(chans):
-                s = quant.scales[c] if c < len(quant.scales) else 1.0
-                z = quant.offsets[c] if c < len(quant.offsets) else 0
-                base = (o * chans + c) * inner
-                for i in range(inner):
-                    q = raw[base + i]
-                    if signed and q > 127:
-                        q -= 256
-                    vals.append((q + z) * s)
+        for i, q in enumerate(qs):
+            c = (i // inner) % chans if inner and chans else 0
+            s = quant.scales[c] if c < len(quant.scales) else 1.0
+            z = quant.offsets[c] if quant.offsets and c < len(quant.offsets)                 else 0
+            vals.append((q + z) * s)
     else:
         s = quant.scale or 1.0
         z = quant.offset or 0
-        vals = []
-        for i in range(n):
-            q = raw[i]
-            if signed and q > 127:
-                q -= 256
-            vals.append((q + z) * s)
+        vals = [(q + z) * s for q in qs]
     return struct.pack('<%df' % len(vals), *vals)
 
 
@@ -141,7 +146,9 @@ class Builder:
         dtype = t.dtype
         if raw is None:
             raise ConvertError('static tensor %r has no data' % t.name)
-        if self.dequantize and dtype.startswith(('qint', 'quint')):
+        if self.dequantize and (dtype.startswith(('qint', 'quint'))
+                                or (t.quant is not None
+                                    and dtype in ('uint8', 'int8'))):
             raw = _dequantize(raw, dtype, t.quant, t.shape)
             dtype = 'float32'
         return raw, dtype
@@ -233,6 +240,11 @@ UNARY = {
 }
 
 REDUCE = {
+    'Max': 'ReduceMax',
+    'Min': 'ReduceMin',
+    'Sum': 'ReduceSum',
+    'Mean': 'ReduceMean',
+    'Prod': 'ReduceProd',
     'ReduceSum': 'ReduceSum',
     'ReduceMean': 'ReduceMean',
     'ReduceMax': 'ReduceMax',
@@ -301,7 +313,8 @@ def _conv(b, n, transposed=False):
 
 
 def _pool(b, n):
-    kind = n.attr('pool_type', '')
+    # the kind is an attribute in most writers and the op name itself in some
+    kind = n.attr('pool_type', '') or n.type
     if 'Max' in kind:
         onnx_op = 'MaxPool'
     elif 'Avg' in kind:
@@ -393,6 +406,18 @@ def _reshape(b, n):
           n.outputs, name=n.name)
 
 
+def _reduce(b, n, onnx_op):
+    axes = n.ints('axes', []) or []
+    keep = 1 if n.attr('keep_dims', True) else 0
+    attrs = [('keepdims', keep, op.A_INT)]
+    if onnx_op == 'ReduceSum' and b.opset >= 13:
+        # ReduceSum moved axes from attribute to input in opset 13
+        inputs = [n.inputs[0], b.const_i64(axes, n.name + '_axes')]
+        return b.add(onnx_op, inputs, n.outputs, name=n.name, attrs=attrs)
+    attrs.append(('axes', axes, op.A_INTS))
+    return b.add(onnx_op, [n.inputs[0]], n.outputs, name=n.name, attrs=attrs)
+
+
 def _neuron(b, n):
     kind = n.attr('neuron_type', '')
     entry = NEURON.get(kind)
@@ -417,6 +442,13 @@ def _neuron(b, n):
 
 def _fully_connected(b, n):
     x = n.inputs[0]
+    # SNPE flattens anything past rank 2; ONNX Gemm insists on rank 2
+    src = b.shape_of(n.inputs[0])
+    if src and len(src) != 2:
+        flat = b.fresh(n.name + '_flat')
+        b.add('Reshape', [x, b.const_i64([src[0], -1], n.name + '_flatshape')],
+              [flat], name=b.fresh(n.name + '_reshape'))
+        x = flat
     w = b.g.tensors[n.inputs[1]]
     raw, dtype = b.tensor_data(w)
     inputs = [x, b.initializer(w, raw=raw, dtype=dtype)]
@@ -509,12 +541,18 @@ def convert_node(b, n):
                      n.outputs, name=n.name,
                      attrs=[('mode', 'constant', op.A_STRING)])
     if t in REDUCE:
-        axes = n.ints('axes', []) or []
-        return b.add(REDUCE[t], [n.inputs[0]], n.outputs, name=n.name,
-                     attrs=[('axes', axes, op.A_INTS),
-                            ('keepdims',
-                             1 if n.attr('keep_dims', True) else 0,
-                             op.A_INT)])
+        return _reduce(b, n, REDUCE[t])
+    if t in BINARY:
+        # SNPE 2.5 names the op directly instead of tagging Eltwise_Binary
+        return b.add(BINARY[t], n.inputs, n.outputs, name=n.name)
+    if t in UNARY:
+        return b.add(UNARY[t], [n.inputs[0]], n.outputs, name=n.name)
+    if t == 'Reduce':
+        kind = n.attr('reduce_type', '')
+        onnx_op = REDUCE.get(kind) or REDUCE.get('Reduce' + kind)
+        if onnx_op is None:
+            raise ConvertError('unsupported reduce type %r' % kind)
+        return _reduce(b, n, onnx_op)
     if t == 'Input':
         return None
     raise ConvertError(
@@ -568,6 +606,16 @@ def _fold_transposes(nodes):
         dead.add(i)
         dead.add(j)
 
+    # chains matter: three pooling ops in a row fold pairwise, so a rewrite
+    # target can itself have been rewritten away
+    def resolve(name):
+        seen = set()
+        while name in rewrite and name not in seen:
+            seen.add(name)
+            name = rewrite[name]
+        return name
+
+    rewrite = {k: resolve(k) for k in rewrite}
     out = []
     for i, n in enumerate(nodes):
         if i in dead:
@@ -615,13 +663,10 @@ def convert(model, graph_index=0, opset=13, dequantize=True, nchw_io=False,
     if fold:
         nodes, rewrite = _fold_transposes(nodes)
 
-    graph_inputs = [t for t in g.tensors.values()
-                    if t.location == 0 or (t.name not in produced
-                                           and not t.is_static
-                                           and t.name in consumed)]
-    graph_inputs = [t for t in graph_inputs if t.name not in b.inits]
-    graph_outputs = [g.tensors[name] for name in sorted(produced - consumed)
-                     if name in g.tensors]
+    # `location` is not a reliable input marker across SNPE versions, so the
+    # boundary is found structurally (see model.Graph.inputs)
+    graph_inputs = [t for t in g.inputs if t.name not in b.inits]
+    graph_outputs = list(g.outputs)
 
     # tensors dropped by the fold pass must be reintroduced if they were the
     # graph boundary

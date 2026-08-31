@@ -31,6 +31,7 @@ class Quant:
         self.axis = axis
         self.scales = scales
         self.offsets = offsets
+        self.bitwidth = 8
 
     @property
     def per_axis(self):
@@ -55,7 +56,7 @@ class Tensor:
 
     @property
     def is_static(self):
-        return self.location == 4
+        return self.location == 4 or self.data is not None
 
     @property
     def is_input(self):
@@ -125,8 +126,38 @@ class Graph:
         return self.tensors.get(name)
 
     @property
+    def produced(self):
+        out = set()
+        for n in self.nodes:
+            out.update(n.outputs)
+        return out
+
+    @property
+    def consumed(self):
+        out = set()
+        for n in self.nodes:
+            out.update(n.inputs)
+        return out
+
+    @property
     def inputs(self):
-        return [t for t in self.tensors.values() if t.location == 0]
+        """Graph inputs, found structurally.
+
+        The `location` field would be the obvious source but writers disagree:
+        SNPE 2.15 marks activations 3 and only the real input 0, while 2.5
+        marks nearly everything 0.  What every writer does agree on is that a
+        weight tensor carries data, so anything consumed, never produced and
+        without data is an input.
+        """
+        produced = self.produced
+        return [self.tensors[n] for n in sorted(self.consumed - produced)
+                if n in self.tensors and not self.tensors[n].is_static]
+
+    @property
+    def outputs(self):
+        consumed = self.consumed
+        return [self.tensors[n] for n in sorted(self.produced - consumed)
+                if n in self.tensors]
 
 
 class Model:
@@ -219,6 +250,9 @@ def load(path_or_bytes):
         _read_model_v3(model, model_buf, off)
         if params_buf is not None:
             _read_params_v3(model, params_buf)
+        from . import v3norm
+        for g in model.graphs:
+            v3norm.normalize(g)
     return model
 
 
@@ -235,9 +269,9 @@ def _read_quant(r, info):
         mn = r.float32_(a, schema.V4.ENC_MIN)
         mx = r.float32_(a, schema.V4.ENC_MAX)
         offset = r.int32_(a, schema.V4.ENC_OFFSET)
-        axis = r.int32_(a, schema.V4.ENC_AXIS)
         if scale != 0.0 or offset != 0 or mn != 0.0 or mx != 0.0:
-            q = Quant(scale=scale, offset=offset, mn=mn, mx=mx, axis=axis)
+            q = Quant(scale=scale, offset=offset, mn=mn, mx=mx)
+            q.bitwidth = r.int32_(a, schema.V4.ENC_BITWIDTH)
     if b is not None:
         entries = r.tables(b, schema.V4.AXIS_ENC_LIST)
         if entries:
@@ -245,6 +279,7 @@ def _read_quant(r, info):
             for e in entries:
                 scales.append(r.float32_(e, schema.V4.ENC_SCALE))
                 offsets.append(r.int32_(e, schema.V4.ENC_OFFSET))
+
             axis = r.int32_(b, schema.V4.AXIS_ENC_I1)
             if q is None:
                 q = Quant()
@@ -383,6 +418,24 @@ def _read_params_v4(model, buf):
 
 # --------------------------------------------------------------------------
 # v3
+def _fxp_quant(entries):
+    """v3 stores encodings as a nested FxpData attribute list.
+
+    Verified against InceptionV3: (0 + offset) * delta reproduces the stored
+    min and (255 + offset) * delta the stored max, which pins the dequantise
+    formula to real = (q + offset) * scale.
+    """
+    for group in entries or []:
+        fields = {}
+        for a in group.value or []:
+            fields[a.name] = a.value
+        if 'delta' in fields:
+            return Quant(scale=fields.get('delta'),
+                         offset=int(fields.get('offset', 0) or 0),
+                         mn=fields.get('min'), mx=fields.get('max'))
+    return None
+
+
 def _read_attr_v3(r, pos):
     name = r.string_(pos, schema.V3.ATTR_NAME)
     t = r.uint8_(pos, schema.V3.ATTR_TYPE)
@@ -463,11 +516,25 @@ def _read_params_v3(model, buf):
             data = None
             dtype = 'float32'
             if dp is not None:
-                dtype = schema.data_type(r.uint8_(dp, schema.V3.TDATA_DTYPE))
-                data = r.array(dp, schema.V3.TDATA_BYTES)
-                if data is None:
-                    data = r.array(dp, schema.V3.TDATA_FLOATS)
-            t = Tensor(tname or '%s.w%d' % (name, i), shape, dtype,
-                       location=4, data=data)
+                dtype = schema.V3.DTYPE.get(
+                    r.uint8_(dp, schema.V3.TDATA_DTYPE), 'float32')
+                size = schema.dtype_size(dtype) or 1
+                # float weights sit in the float vector, quantized ones in the
+                # byte vector; either way the count is in elements
+                data = r.raw(dp, schema.V3.TDATA_BYTES, size)
+                if not data:
+                    data = r.raw(dp, schema.V3.TDATA_FLOATS, size)
+            # v3 names weights per node ('weights_0', 'bias'), so they
+            # collide across the graph unless qualified
+            local = tname or 'w%d' % i
+            quant = None
+            for ap in r.tables(tp, schema.V3.TENSOR_ATTRIBUTES):
+                a = _read_attr_v3(r, ap)
+                if a.name == 'FxpData' and a.kind == 'attributes':
+                    quant = _fxp_quant(a.value)
+            if quant is not None and dtype in ('uint8', 'int8'):
+                dtype = 'q' + dtype
+            t = Tensor('%s.%s' % (name, local), shape, dtype,
+                       location=4, data=data, quant=quant)
             g.tensors[t.name] = t
             node.inputs.append(t.name)

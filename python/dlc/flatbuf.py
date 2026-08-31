@@ -107,6 +107,19 @@ class Reader:
             return self.buf[pos:pos + n]
         return list(struct.unpack_from('<%d%s' % (n, fmt), self.buf, pos))
 
+    def raw(self, table, off, itemsize=1, wide=False):
+        """Vector payload as raw bytes.
+
+        A FlatBuffers vector counts elements, not bytes, so reading a float
+        vector as bytes needs the element size; v3 stores float weights in a
+        float vector and quantized ones in a byte vector.
+        """
+        v = self._vector(table, off, wide)
+        if v is None:
+            return None
+        pos, n = v
+        return self.buf[pos:pos + n * itemsize]
+
     def table_(self, table, off):
         f = self._field(table, off)
         if not f:
